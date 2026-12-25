@@ -1,6 +1,6 @@
 /**
  * BeeSkilled Real Student Review System
- * Frontend integration with Google Apps Script Web App + Google Sheets
+ * Horizontal Swipe + Arrow Carousel + Google Apps Script Integration
  */
 (function () {
     'use strict';
@@ -8,8 +8,6 @@
     // Tumhara deployed Google Apps Script Web App URL (already connected)
     const REVIEWS_API_URL = 'https://script.google.com/macros/s/AKfycby3ntBIFyFeHhYsYMMCbXMZLdNWirOn0EMngjdjTVXl36eiAP1Gywmb8JM2edZ6y-KP/exec';
 
-    const INITIAL_VISIBLE_COUNT = 6;
-    const LOAD_MORE_STEP = 6;
     const MIN_FORM_OPEN_MS = 3000;
     const DUPLICATE_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours
     const STORAGE_KEY = 'beeskilled_submitted_reviews_v1';
@@ -32,10 +30,10 @@
     ];
 
     let approvedReviews = [];
-    let visibleCount = INITIAL_VISIBLE_COUNT;
     let selectedRating = 0;
     let modalOpenedAt = 0;
     let isSubmitting = false;
+    let scrollRafId = null;
 
     // DOM references
     const ratingPill = document.getElementById('reviewsRatingPill');
@@ -55,7 +53,6 @@
     const emptyState = document.getElementById('reviewsEmptyState');
     const reviewsGrid = document.getElementById('reviewsGrid');
     const loadMoreWrap = document.getElementById('reviewsLoadMoreWrap');
-    const loadMoreBtn = document.getElementById('reviewsLoadMoreBtn');
     const retryBtn = document.getElementById('retryLoadReviewsBtn');
 
     const openModalBtn = document.getElementById('openReviewModalBtn');
@@ -88,6 +85,29 @@
 
     // Move modal directly under <body> so z-index sits cleanly above fixed header
     document.body.appendChild(reviewModal);
+
+    // Create Carousel Controls right after #reviewsGrid (no index.html changes needed)
+    const carouselControls = document.createElement('div');
+    carouselControls.className = 'reviews-carousel-controls';
+    carouselControls.hidden = true;
+    carouselControls.innerHTML = `
+        <button type="button" class="reviews-nav-btn" id="reviewsPrevBtn" aria-label="Previous review">
+            <i class="fas fa-chevron-left"></i>
+        </button>
+        <div class="reviews-slider-center">
+            <div class="reviews-dots" id="reviewsDots" role="tablist" aria-label="Review slides"></div>
+            <span class="reviews-counter" id="reviewsCounter" hidden>1 / 1</span>
+        </div>
+        <button type="button" class="reviews-nav-btn" id="reviewsNextBtn" aria-label="Next review">
+            <i class="fas fa-chevron-right"></i>
+        </button>
+    `;
+    reviewsGrid.insertAdjacentElement('afterend', carouselControls);
+
+    const prevBtn = document.getElementById('reviewsPrevBtn');
+    const nextBtn = document.getElementById('reviewsNextBtn');
+    const dotsEl = document.getElementById('reviewsDots');
+    const counterEl = document.getElementById('reviewsCounter');
 
     /* ─── UTILITIES ─────────────────────────────────────────── */
 
@@ -180,7 +200,7 @@
             list.push({ fp: fingerprint, ts: Date.now() });
             localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
         } catch (_) {
-            // Ignore storage quota / private-mode restrictions
+            // Ignore storage restrictions
         }
     }
 
@@ -213,10 +233,10 @@
 
         const avgFormatted = stats.average.toFixed(1);
         const countLabel = stats.total === 1
-            ? '1 approved student review'
-            : `${stats.total} approved student reviews`;
+            ? '1 approved review'
+            : `${stats.total} approved reviews`;
 
-        // Header summary pill
+        // Header summary pill (desktop)
         avgScoreEl.textContent = avgFormatted;
         renderStarIcons(avgStarsEl, stats.average, true);
         avgStarsEl.setAttribute('aria-label', `${avgFormatted} out of 5 stars`);
@@ -264,6 +284,94 @@
         breakdownCard.hidden = false;
     }
 
+    /* ─── CAROUSEL HELPERS ──────────────────────────────────── */
+
+    function getSlideStep() {
+        const firstCard = reviewsGrid.querySelector('.review-card');
+        if (!firstCard) return 300;
+        const style = window.getComputedStyle(reviewsGrid);
+        const gap = parseFloat(style.columnGap || style.gap) || 16;
+        return firstCard.getBoundingClientRect().width + gap;
+    }
+
+    function getCarouselMetrics() {
+        const total = approvedReviews.length;
+        const step = getSlideStep();
+        const maxScroll = Math.max(0, reviewsGrid.scrollWidth - reviewsGrid.clientWidth);
+        const visibleCards = Math.max(1, Math.round((reviewsGrid.clientWidth + 16) / step));
+        const stops = Math.max(1, total - visibleCards + 1);
+        const currentIndex = maxScroll <= 4
+            ? 0
+            : Math.min(stops - 1, Math.max(0, Math.round(reviewsGrid.scrollLeft / step)));
+
+        return { total, step, maxScroll, stops, currentIndex };
+    }
+
+    function buildCarouselDots(stops, currentIndex) {
+        dotsEl.textContent = '';
+
+        // Use clean counter if too many stops so mobile row stays tidy
+        if (stops > 10) {
+            dotsEl.hidden = true;
+            counterEl.hidden = false;
+            counterEl.textContent = `${currentIndex + 1} / ${stops}`;
+            return;
+        }
+
+        dotsEl.hidden = false;
+        counterEl.hidden = true;
+
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < stops; i++) {
+            const dot = document.createElement('button');
+            dot.type = 'button';
+            dot.className = 'reviews-dot' + (i === currentIndex ? ' is-active' : '');
+            dot.setAttribute('aria-label', `Go to slide ${i + 1}`);
+            dot.setAttribute('aria-selected', String(i === currentIndex));
+            dot.dataset.index = String(i);
+            frag.appendChild(dot);
+        }
+        dotsEl.appendChild(frag);
+    }
+
+    function updateCarouselState(rebuildDots) {
+        if (approvedReviews.length <= 1 || reviewsGrid.hidden) {
+            carouselControls.hidden = true;
+            return;
+        }
+
+        const { maxScroll, stops, currentIndex } = getCarouselMetrics();
+
+        if (maxScroll <= 4) {
+            carouselControls.hidden = true;
+            return;
+        }
+
+        carouselControls.hidden = false;
+        prevBtn.disabled = reviewsGrid.scrollLeft <= 4;
+        nextBtn.disabled = reviewsGrid.scrollLeft >= maxScroll - 4;
+
+        if (rebuildDots || (dotsEl.children.length !== stops && stops <= 10)) {
+            buildCarouselDots(stops, currentIndex);
+        } else if (stops > 10) {
+            dotsEl.hidden = true;
+            counterEl.hidden = false;
+            counterEl.textContent = `${currentIndex + 1} / ${stops}`;
+        } else {
+            Array.from(dotsEl.children).forEach((dot, idx) => {
+                const active = idx === currentIndex;
+                dot.classList.toggle('is-active', active);
+                dot.setAttribute('aria-selected', String(active));
+            });
+        }
+    }
+
+    function scrollCarouselBy(direction) {
+        const { step, maxScroll } = getCarouselMetrics();
+        const target = Math.min(maxScroll, Math.max(0, reviewsGrid.scrollLeft + direction * step));
+        reviewsGrid.scrollTo({ left: target, behavior: 'smooth' });
+    }
+
     function createReviewCard(review) {
         const card = document.createElement('article');
         card.className = 'review-card';
@@ -281,6 +389,7 @@
         const domainBadge = document.createElement('span');
         domainBadge.className = 'review-domain-badge';
         domainBadge.textContent = review.domain || 'Internship';
+        domainBadge.title = review.domain || 'Internship';
 
         topRow.appendChild(starsEl);
         topRow.appendChild(domainBadge);
@@ -332,30 +441,27 @@
         return card;
     }
 
-    function renderReviewsGrid() {
+    function renderReviewsSlider() {
         reviewsGrid.textContent = '';
+        if (loadMoreWrap) loadMoreWrap.hidden = true;
 
         if (approvedReviews.length === 0) {
             reviewsGrid.hidden = true;
-            loadMoreWrap.hidden = true;
+            carouselControls.hidden = true;
             emptyState.hidden = false;
             return;
         }
 
         emptyState.hidden = true;
-        const slice = approvedReviews.slice(0, visibleCount);
+        reviewsGrid.classList.toggle('single-review', approvedReviews.length === 1);
+
         const fragment = document.createDocumentFragment();
-        slice.forEach((rev) => fragment.appendChild(createReviewCard(rev)));
+        approvedReviews.forEach((rev) => fragment.appendChild(createReviewCard(rev)));
         reviewsGrid.appendChild(fragment);
         reviewsGrid.hidden = false;
+        reviewsGrid.scrollLeft = 0;
 
-        if (approvedReviews.length > visibleCount) {
-            const remaining = approvedReviews.length - visibleCount;
-            loadMoreBtn.textContent = `Show More Reviews (${remaining} remaining)`;
-            loadMoreWrap.hidden = false;
-        } else {
-            loadMoreWrap.hidden = true;
-        }
+        requestAnimationFrame(() => updateCarouselState(true));
     }
 
     /* ─── FETCH APPROVED REVIEWS ────────────────────────────── */
@@ -365,7 +471,8 @@
         errorState.hidden = true;
         emptyState.hidden = true;
         reviewsGrid.hidden = true;
-        loadMoreWrap.hidden = true;
+        carouselControls.hidden = true;
+        if (loadMoreWrap) loadMoreWrap.hidden = true;
 
         if (!isApiConfigured()) {
             loadingState.hidden = true;
@@ -391,7 +498,6 @@
                 throw new Error(data && data.error ? data.error : 'Invalid response from review server.');
             }
 
-            // Defensive filter: only keep valid 1-5 rated entries returned by server
             approvedReviews = data.reviews.filter((item) => {
                 const r = Number(item && item.rating);
                 return (
@@ -405,12 +511,11 @@
                 );
             });
 
-            visibleCount = INITIAL_VISIBLE_COUNT;
             loadingState.hidden = true;
 
             const stats = calculateStats(approvedReviews);
             renderStats(stats);
-            renderReviewsGrid();
+            renderReviewsSlider();
         } catch (err) {
             console.error('[BeeSkilled Reviews] Fetch error:', err);
             loadingState.hidden = true;
@@ -503,13 +608,11 @@
             return;
         }
 
-        // Spam guard 1: Honeypot
         if (honeypotInput && honeypotInput.value.trim() !== '') {
             showFormError('Submission rejected.');
             return;
         }
 
-        // Spam guard 2: Minimum human interaction time
         if (Date.now() - modalOpenedAt < MIN_FORM_OPEN_MS) {
             showFormError('Please take a moment to review your details before submitting.');
             return;
@@ -525,7 +628,6 @@
         const reviewText = reviewTextarea.value.trim();
         const consent = consentCheckbox.checked;
 
-        // Input validation
         if (studentName.length < 2 || studentName.length > 80) {
             showFormError('Please enter your full name (2–80 characters).');
             nameInput.focus();
@@ -580,7 +682,6 @@
         setSubmitLoading(true);
 
         try {
-            // Use text/plain to avoid CORS OPTIONS preflight failure with Google Apps Script
             const response = await fetch(REVIEWS_API_URL, {
                 method: 'POST',
                 headers: {
@@ -615,6 +716,30 @@
     }
 
     /* ─── EVENT BINDINGS ────────────────────────────────────── */
+
+    prevBtn?.addEventListener('click', () => scrollCarouselBy(-1));
+    nextBtn?.addEventListener('click', () => scrollCarouselBy(1));
+
+    dotsEl?.addEventListener('click', (e) => {
+        const dot = e.target.closest('.reviews-dot');
+        if (!dot) return;
+        const idx = Number(dot.dataset.index);
+        if (Number.isNaN(idx)) return;
+        const { step } = getCarouselMetrics();
+        reviewsGrid.scrollTo({ left: idx * step, behavior: 'smooth' });
+    });
+
+    reviewsGrid.addEventListener('scroll', () => {
+        if (scrollRafId) return;
+        scrollRafId = requestAnimationFrame(() => {
+            scrollRafId = null;
+            updateCarouselState(false);
+        });
+    }, { passive: true });
+
+    window.addEventListener('resize', () => {
+        updateCarouselState(true);
+    }, { passive: true });
 
     openModalBtn?.addEventListener('click', openReviewModal);
     emptyWriteBtn?.addEventListener('click', openReviewModal);
@@ -663,14 +788,8 @@
     });
 
     reviewForm?.addEventListener('submit', handleReviewSubmit);
-
-    loadMoreBtn?.addEventListener('click', () => {
-        visibleCount += LOAD_MORE_STEP;
-        renderReviewsGrid();
-    });
-
     retryBtn?.addEventListener('click', loadApprovedReviews);
 
-    // Initial load of approved reviews
+    // Initial load
     loadApprovedReviews();
 })();
