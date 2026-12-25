@@ -1,11 +1,7 @@
-/**
- * BeeSkilled Real Student Review System
- * Horizontal Swipe + Arrow Carousel + Google Apps Script Integration
- */
 (function () {
     'use strict';
 
-    // Tumhara deployed Google Apps Script Web App URL (already connected)
+
     const REVIEWS_API_URL = 'https://script.google.com/macros/s/AKfycby3ntBIFyFeHhYsYMMCbXMZLdNWirOn0EMngjdjTVXl36eiAP1Gywmb8JM2edZ6y-KP/exec';
 
     const MIN_FORM_OPEN_MS = 3000;
@@ -34,6 +30,9 @@
     let modalOpenedAt = 0;
     let isSubmitting = false;
     let scrollRafId = null;
+    let resizeRafId = null;
+    let targetSlideIndex = null;
+    let targetUnlockTimer = null;
 
     // DOM references
     const ratingPill = document.getElementById('reviewsRatingPill');
@@ -284,37 +283,112 @@
         breakdownCard.hidden = false;
     }
 
-    /* ─── CAROUSEL HELPERS ──────────────────────────────────── */
+    /* ─── SMART READ MORE DETECTION ─────────────────────────── */
 
-    function getSlideStep() {
-        const firstCard = reviewsGrid.querySelector('.review-card');
-        if (!firstCard) return 300;
+    function setReadMoreButtonState(toggleBtn, expanded) {
+        const label = toggleBtn.querySelector('.read-more-label');
+        if (label) {
+            label.textContent = expanded ? 'Show less' : 'Read more';
+        }
+        toggleBtn.setAttribute('aria-expanded', String(expanded));
+    }
+
+    function syncReadMoreButtons() {
+        const cards = reviewsGrid.querySelectorAll('.review-card');
+        cards.forEach((card) => {
+            const textEl = card.querySelector('.review-text');
+            const toggleBtn = card.querySelector('.review-read-more');
+            if (!textEl || !toggleBtn) return;
+
+            const isExpanded = card.dataset.expanded === 'true';
+
+            // Temporarily clamp to measure exact overflow for current width
+            textEl.classList.add('is-clamped');
+            const needsClamp = textEl.scrollHeight > textEl.clientHeight + 2;
+
+            if (!needsClamp) {
+                textEl.classList.remove('is-clamped');
+                toggleBtn.hidden = true;
+                card.dataset.expanded = 'false';
+                setReadMoreButtonState(toggleBtn, false);
+                return;
+            }
+
+            toggleBtn.hidden = false;
+            if (isExpanded) {
+                textEl.classList.remove('is-clamped');
+                setReadMoreButtonState(toggleBtn, true);
+            } else {
+                textEl.classList.add('is-clamped');
+                setReadMoreButtonState(toggleBtn, false);
+            }
+        });
+    }
+
+    /* ─── BULLETPROOF CAROUSEL NAVIGATION ───────────────────── */
+
+    function getStopPositions() {
+        const cards = Array.from(reviewsGrid.querySelectorAll('.review-card'));
+        const maxScroll = Math.max(0, Math.round(reviewsGrid.scrollWidth - reviewsGrid.clientWidth));
+
+        if (cards.length === 0 || maxScroll <= 4) {
+            return { cards, maxScroll: 0, stops: [0] };
+        }
+
         const style = window.getComputedStyle(reviewsGrid);
-        const gap = parseFloat(style.columnGap || style.gap) || 16;
-        return firstCard.getBoundingClientRect().width + gap;
+        const padLeft = parseFloat(style.paddingLeft) || 0;
+        const stops = [];
+
+        cards.forEach((card) => {
+            // #reviews .reviews-grid has position: relative -> exact offsetLeft
+            const rawLeft = Math.round(card.offsetLeft - padLeft);
+            const clamped = Math.min(maxScroll, Math.max(0, rawLeft));
+
+            // Deduplicate stops that collapse into maxScroll
+            if (stops.length === 0 || clamped - stops[stops.length - 1] > 8) {
+                stops.push(clamped);
+            }
+        });
+
+        // Make sure the final edge is reachable if slightly shy of maxScroll
+        if (stops.length > 0 && maxScroll - stops[stops.length - 1] > 8) {
+            stops.push(maxScroll);
+        }
+
+        return { cards, maxScroll, stops };
     }
 
     function getCarouselMetrics() {
-        const total = approvedReviews.length;
-        const step = getSlideStep();
-        const maxScroll = Math.max(0, reviewsGrid.scrollWidth - reviewsGrid.clientWidth);
-        const visibleCards = Math.max(1, Math.round((reviewsGrid.clientWidth + 16) / step));
-        const stops = Math.max(1, total - visibleCards + 1);
-        const currentIndex = maxScroll <= 4
-            ? 0
-            : Math.min(stops - 1, Math.max(0, Math.round(reviewsGrid.scrollLeft / step)));
+        const { cards, maxScroll, stops } = getStopPositions();
+        const scrollLeft = reviewsGrid.scrollLeft;
 
-        return { total, step, maxScroll, stops, currentIndex };
+        let currentIndex = 0;
+        let minDiff = Infinity;
+
+        stops.forEach((pos, idx) => {
+            const diff = Math.abs(scrollLeft - pos);
+            if (diff < minDiff) {
+                minDiff = diff;
+                currentIndex = idx;
+            }
+        });
+
+        return {
+            cards,
+            maxScroll,
+            stops,
+            stopCount: stops.length,
+            currentIndex
+        };
     }
 
-    function buildCarouselDots(stops, currentIndex) {
+    function buildCarouselDots(stopCount, activeIndex) {
         dotsEl.textContent = '';
 
-        // Use clean counter if too many stops so mobile row stays tidy
-        if (stops > 10) {
+        if (stopCount > 10) {
             dotsEl.hidden = true;
             counterEl.hidden = false;
-            counterEl.textContent = `${currentIndex + 1} / ${stops}`;
+            counterEl.textContent = `${activeIndex + 1} / ${stopCount}`;
             return;
         }
 
@@ -322,16 +396,33 @@
         counterEl.hidden = true;
 
         const frag = document.createDocumentFragment();
-        for (let i = 0; i < stops; i++) {
+        for (let i = 0; i < stopCount; i++) {
             const dot = document.createElement('button');
             dot.type = 'button';
-            dot.className = 'reviews-dot' + (i === currentIndex ? ' is-active' : '');
+            dot.className = 'reviews-dot' + (i === activeIndex ? ' is-active' : '');
             dot.setAttribute('aria-label', `Go to slide ${i + 1}`);
-            dot.setAttribute('aria-selected', String(i === currentIndex));
+            dot.setAttribute('aria-selected', String(i === activeIndex));
             dot.dataset.index = String(i);
             frag.appendChild(dot);
         }
         dotsEl.appendChild(frag);
+    }
+
+    function syncControlIndicators(activeIndex, stopCount) {
+        prevBtn.disabled = activeIndex <= 0;
+        nextBtn.disabled = activeIndex >= stopCount - 1;
+
+        if (stopCount > 10) {
+            dotsEl.hidden = true;
+            counterEl.hidden = false;
+            counterEl.textContent = `${activeIndex + 1} / ${stopCount}`;
+        } else {
+            Array.from(dotsEl.children).forEach((dot, idx) => {
+                const active = idx === activeIndex;
+                dot.classList.toggle('is-active', active);
+                dot.setAttribute('aria-selected', String(active));
+            });
+        }
     }
 
     function updateCarouselState(rebuildDots) {
@@ -340,41 +431,62 @@
             return;
         }
 
-        const { maxScroll, stops, currentIndex } = getCarouselMetrics();
+        const { maxScroll, stopCount, currentIndex } = getCarouselMetrics();
 
-        if (maxScroll <= 4) {
+        if (maxScroll <= 4 || stopCount <= 1) {
             carouselControls.hidden = true;
             return;
         }
 
         carouselControls.hidden = false;
-        prevBtn.disabled = reviewsGrid.scrollLeft <= 4;
-        nextBtn.disabled = reviewsGrid.scrollLeft >= maxScroll - 4;
+        const displayIndex = targetSlideIndex !== null
+            ? Math.min(stopCount - 1, Math.max(0, targetSlideIndex))
+            : currentIndex;
 
-        if (rebuildDots || (dotsEl.children.length !== stops && stops <= 10)) {
-            buildCarouselDots(stops, currentIndex);
-        } else if (stops > 10) {
-            dotsEl.hidden = true;
-            counterEl.hidden = false;
-            counterEl.textContent = `${currentIndex + 1} / ${stops}`;
-        } else {
-            Array.from(dotsEl.children).forEach((dot, idx) => {
-                const active = idx === currentIndex;
-                dot.classList.toggle('is-active', active);
-                dot.setAttribute('aria-selected', String(active));
-            });
+        if (rebuildDots || (dotsEl.children.length !== stopCount && stopCount <= 10)) {
+            buildCarouselDots(stopCount, displayIndex);
         }
+
+        syncControlIndicators(displayIndex, stopCount);
+    }
+
+    function unlockTargetSlide() {
+        clearTimeout(targetUnlockTimer);
+        targetUnlockTimer = null;
+        targetSlideIndex = null;
+    }
+
+    function scrollToSlide(index) {
+        const { stops, stopCount } = getCarouselMetrics();
+        if (stopCount <= 1) return;
+
+        const clampedIdx = Math.min(stopCount - 1, Math.max(0, index));
+        targetSlideIndex = clampedIdx;
+
+        clearTimeout(targetUnlockTimer);
+        targetUnlockTimer = setTimeout(() => {
+            targetSlideIndex = null;
+            updateCarouselState(false);
+        }, 550);
+
+        reviewsGrid.scrollTo({
+            left: stops[clampedIdx],
+            behavior: 'smooth'
+        });
+
+        syncControlIndicators(clampedIdx, stopCount);
     }
 
     function scrollCarouselBy(direction) {
-        const { step, maxScroll } = getCarouselMetrics();
-        const target = Math.min(maxScroll, Math.max(0, reviewsGrid.scrollLeft + direction * step));
-        reviewsGrid.scrollTo({ left: target, behavior: 'smooth' });
+        const { currentIndex } = getCarouselMetrics();
+        const baseIndex = targetSlideIndex !== null ? targetSlideIndex : currentIndex;
+        scrollToSlide(baseIndex + direction);
     }
 
     function createReviewCard(review) {
         const card = document.createElement('article');
         card.className = 'review-card';
+        card.dataset.expanded = 'false';
 
         // Top row: Stars + Domain badge
         const topRow = document.createElement('div');
@@ -394,10 +506,41 @@
         topRow.appendChild(starsEl);
         topRow.appendChild(domainBadge);
 
-        // Review text (textContent ensures safe escaping)
+        // Comment body + Read more toggle
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'review-body';
+
         const textEl = document.createElement('p');
         textEl.className = 'review-text';
         textEl.textContent = review.review || '';
+
+        const readMoreBtn = document.createElement('button');
+        readMoreBtn.type = 'button';
+        readMoreBtn.className = 'review-read-more';
+        readMoreBtn.setAttribute('aria-expanded', 'false');
+        readMoreBtn.hidden = true;
+
+        const readMoreLabel = document.createElement('span');
+        readMoreLabel.className = 'read-more-label';
+        readMoreLabel.textContent = 'Read more';
+
+        const readMoreIcon = document.createElement('i');
+        readMoreIcon.className = 'fas fa-chevron-down';
+        readMoreIcon.setAttribute('aria-hidden', 'true');
+
+        readMoreBtn.appendChild(readMoreLabel);
+        readMoreBtn.appendChild(readMoreIcon);
+
+        readMoreBtn.addEventListener('click', () => {
+            const wasExpanded = card.dataset.expanded === 'true';
+            const nextExpanded = !wasExpanded;
+            card.dataset.expanded = String(nextExpanded);
+            textEl.classList.toggle('is-clamped', !nextExpanded);
+            setReadMoreButtonState(readMoreBtn, nextExpanded);
+        });
+
+        bodyEl.appendChild(textEl);
+        bodyEl.appendChild(readMoreBtn);
 
         // Author footer
         const authorEl = document.createElement('div');
@@ -415,10 +558,12 @@
         const nameEl = document.createElement('div');
         nameEl.className = 'review-name';
         nameEl.textContent = review.name || 'Student';
+        nameEl.title = review.name || 'Student';
 
         const collegeEl = document.createElement('div');
         collegeEl.className = 'review-role';
         collegeEl.textContent = review.college || '';
+        collegeEl.title = review.college || '';
 
         metaEl.appendChild(nameEl);
         metaEl.appendChild(collegeEl);
@@ -435,13 +580,14 @@
         authorEl.appendChild(metaEl);
 
         card.appendChild(topRow);
-        card.appendChild(textEl);
+        card.appendChild(bodyEl);
         card.appendChild(authorEl);
 
         return card;
     }
 
     function renderReviewsSlider() {
+        unlockTargetSlide();
         reviewsGrid.textContent = '';
         if (loadMoreWrap) loadMoreWrap.hidden = true;
 
@@ -461,7 +607,10 @@
         reviewsGrid.hidden = false;
         reviewsGrid.scrollLeft = 0;
 
-        requestAnimationFrame(() => updateCarouselState(true));
+        requestAnimationFrame(() => {
+            syncReadMoreButtons();
+            updateCarouselState(true);
+        });
     }
 
     /* ─── FETCH APPROVED REVIEWS ────────────────────────────── */
@@ -725,20 +874,41 @@
         if (!dot) return;
         const idx = Number(dot.dataset.index);
         if (Number.isNaN(idx)) return;
-        const { step } = getCarouselMetrics();
-        reviewsGrid.scrollTo({ left: idx * step, behavior: 'smooth' });
+        scrollToSlide(idx);
     });
+
+    // Manual touch / wheel interaction immediately unlocks programmatic target
+    reviewsGrid.addEventListener('touchstart', unlockTargetSlide, { passive: true });
+    reviewsGrid.addEventListener('wheel', unlockTargetSlide, { passive: true });
 
     reviewsGrid.addEventListener('scroll', () => {
         if (scrollRafId) return;
         scrollRafId = requestAnimationFrame(() => {
             scrollRafId = null;
+            if (targetSlideIndex !== null) {
+                const { stops } = getCarouselMetrics();
+                const targetPos = stops[targetSlideIndex];
+                if (targetPos !== undefined && Math.abs(reviewsGrid.scrollLeft - targetPos) <= 4) {
+                    unlockTargetSlide();
+                }
+            }
             updateCarouselState(false);
         });
     }, { passive: true });
 
+    reviewsGrid.addEventListener('scrollend', () => {
+        unlockTargetSlide();
+        updateCarouselState(false);
+    });
+
     window.addEventListener('resize', () => {
-        updateCarouselState(true);
+        if (resizeRafId) return;
+        resizeRafId = requestAnimationFrame(() => {
+            resizeRafId = null;
+            unlockTargetSlide();
+            syncReadMoreButtons();
+            updateCarouselState(true);
+        });
     }, { passive: true });
 
     openModalBtn?.addEventListener('click', openReviewModal);
